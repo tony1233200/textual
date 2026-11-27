@@ -197,11 +197,55 @@ class DirectoryTree(Tree[DirEntry]):
                 load queue has finished processing.
         """
         assert node.data is not None
+        load_queue = self._load_queue
         if not node.data.loaded:
             node.data.loaded = True
-            self._load_queue.put_nowait(node)
+            load_queue.put_nowait(node)
 
-        return AwaitComplete(self._load_queue.join())
+        return AwaitComplete(self._wait_for_load_queue(load_queue))
+
+    def _loader_running(self) -> bool:
+        """Check if the `_loader` worker is still running for this widget.
+
+        Returns:
+            `True` if the loader worker exists and has not been cancelled
+                or finished, otherwise `False`.
+        """
+        return any(
+            worker.node is self
+            and worker.group == "_loader"
+            and not worker.is_cancelled
+            and not worker.is_finished
+            for worker in self.workers
+        )
+
+    async def _wait_for_load_queue(self, load_queue: Queue[TreeNode[DirEntry]]) -> None:
+        """Wait until the given load queue has been processed.
+
+        Waiting stops early if the queue will never drain: the `_loader`
+        worker has been cancelled or has finished (as happens while the app
+        is shutting down), or the queue has been replaced by a call to
+        [`reload`][textual.widgets.DirectoryTree.reload]. Waiting for
+        `join()` to finish in either case would block forever.
+
+        Args:
+            load_queue: The queue to wait on.
+        """
+        # Wait on the queue's join() in a task of its own, so that giving up
+        # early never cancels the shared join future other waiters may be
+        # awaiting too.
+        join_task = asyncio.ensure_future(load_queue.join())
+        while not join_task.done():
+            if self._load_queue is not load_queue:
+                # The queue was replaced by reload(); nodes left in the old
+                # queue will never be loaded.
+                return
+            if not self._loader_running():
+                # The loader is gone, so the queued nodes will never be
+                # loaded; don't wait for a join() that can never complete.
+                return
+            await asyncio.sleep(0.05)
+        await join_task
 
     def reload(self) -> AwaitComplete:
         """Reload the `DirectoryTree` contents.
@@ -531,34 +575,43 @@ class DirectoryTree(Tree[DirEntry]):
         """Background loading queue processor."""
         worker = get_current_worker()
         load_queue = self._load_queue
-        while not worker.is_cancelled:
-            # Get the next node that needs loading off the queue. Note that
-            # this blocks if the queue is empty.
-            node = await load_queue.get()
-            content: list[Path] = []
-            async with self.lock:
-                cursor_node = self.cursor_node
-                try:
-                    # Spin up a short-lived thread that will load the content of
-                    # the directory associated with that node.
-                    content = await self._load_directory(node).wait()
-                except WorkerCancelled:
-                    # The worker was cancelled, that would suggest we're all
-                    # done here and we should get out of the loader in general.
-                    break
-                except WorkerFailed:
-                    # This particular worker failed to start. We don't know the
-                    # reason so let's no-op that (for now anyway).
-                    pass
-                else:
-                    # We're still here and we have directory content, get it into
-                    # the tree.
-                    if content:
-                        self._populate_node(node, content)
-                        if cursor_node is not None:
-                            self.move_cursor(cursor_node, animate=False)
-                finally:
-                    load_queue.task_done()
+        try:
+            while not worker.is_cancelled:
+                # Get the next node that needs loading off the queue. Note that
+                # this blocks if the queue is empty.
+                node = await load_queue.get()
+                content: list[Path] = []
+                async with self.lock:
+                    cursor_node = self.cursor_node
+                    try:
+                        # Spin up a short-lived thread that will load the content of
+                        # the directory associated with that node.
+                        content = await self._load_directory(node).wait()
+                    except WorkerCancelled:
+                        # The worker was cancelled, that would suggest we're all
+                        # done here and we should get out of the loader in general.
+                        break
+                    except WorkerFailed:
+                        # This particular worker failed to start. We don't know the
+                        # reason so let's no-op that (for now anyway).
+                        pass
+                    else:
+                        # We're still here and we have directory content, get it into
+                        # the tree.
+                        if content:
+                            self._populate_node(node, content)
+                            if cursor_node is not None:
+                                self.move_cursor(cursor_node, animate=False)
+                    finally:
+                        load_queue.task_done()
+        finally:
+            # The loader is going away (it was cancelled, for example while
+            # the app is shutting down). Nodes still in the queue will never
+            # be loaded, so mark them done rather than leave anything waiting
+            # on the queue's join() forever.
+            while not load_queue.empty():
+                load_queue.get_nowait()
+                load_queue.task_done()
 
     async def _on_tree_node_expanded(self, event: Tree.NodeExpanded[DirEntry]) -> None:
         event.stop()

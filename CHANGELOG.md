@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- Fixed `DirectoryTree` blocking app exit forever when a folder is expanded after the `_loader` worker is cancelled, or after `reload()` replaces the load queue https://github.com/Textualize/textual/issues/6799
+
 ## [8.2.8] - 2026-06-30
 
 ### Fixed
