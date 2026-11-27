@@ -241,32 +241,56 @@ class XTermParser(Parser[Message]):
                 try:
                     new_character = yield read1(constants.ESCAPE_DELAY)
                 except ParseTimeout:
-                    send_sequence()
+                    if bracketed_paste:
+                        # Inside a bracketed paste, an unfinished escape
+                        # sequence is literal paste content, not a key.
+                        paste_buffer.append(sequence[1:])
+                    else:
+                        send_sequence()
                     break
                 except ParseEOF:
-                    send_sequence()
+                    if bracketed_paste:
+                        paste_buffer.append(sequence[1:])
+                    else:
+                        send_sequence()
                     return
 
                 if new_character == ESC:
-                    send_sequence(process_alt=False)
+                    if bracketed_paste:
+                        # Inside a bracketed paste, the sequence so far is
+                        # literal paste content; keep it, and let the new
+                        # ESC start the next sequence (it may be the closer).
+                        paste_buffer.append(sequence[1:])
+                        paste_buffer.append(ESC)
+                    else:
+                        send_sequence(process_alt=False)
                     sequence = character
                     continue
                 else:
                     sequence += new_character
                     if len(sequence) > _MAX_SEQUENCE_SEARCH_THRESHOLD:
+                        if bracketed_paste:
+                            # Paste content is unbounded; keep accumulating
+                            # instead of reissuing it as keys.
+                            continue
                         reissue_sequence_as_keys(sequence)
                         break
 
                 self.debug_log(f"sequence={sequence!r}")
                 if sequence in SPECIAL_SEQUENCES:
-                    if sequence == FOCUSIN:
+                    if bracketed_paste:
+                        if sequence == BRACKETED_PASTE_END:
+                            bracketed_paste = False
+                        else:
+                            # A nested paste start or focus sequence inside
+                            # a paste is literal content, not a control signal.
+                            paste_buffer.append(sequence[1:])
+                    elif sequence == FOCUSIN:
                         on_token(events.AppFocus())
                     elif sequence == FOCUSOUT:
                         on_token(events.AppBlur())
                     elif sequence == BRACKETED_PASTE_START:
                         bracketed_paste = True
-                    elif sequence == BRACKETED_PASTE_END:
-                        bracketed_paste = False
                     break
                 if match := _re_in_band_window_resize.fullmatch(sequence):
                     height, width, pixel_height, pixel_width = [

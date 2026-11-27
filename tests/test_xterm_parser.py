@@ -89,6 +89,30 @@ def test_bracketed_paste_amongst_other_codes(parser):
     assert events[2].key == "end"
 
 
+@pytest.mark.parametrize(
+    "pasted_text",
+    [
+        # A raw ESC inside the paste must stay literal; the rest of the
+        # paste must not be reissued as Key events.
+        # https://github.com/Textualize/textual/issues/6802
+        "hello\x1bworld\rmore",
+        "ab\x1bcd",
+        # Longer than the sequence search threshold (32).
+        "a\x1b" + "x" * 37,
+        # A focus sequence inside the paste is literal content.
+        "a\x1b[Ib",
+        "a\x1b[Ob",
+        # A nested paste start inside the paste is literal content.
+        "a\x1b[200~b",
+    ],
+)
+def test_bracketed_paste_with_raw_escape(parser, pasted_text):
+    events = list(parser.feed(f"\x1b[200~{pasted_text}\x1b[201~"))
+    assert len(events) == 1
+    assert isinstance(events[0], Paste)
+    assert events[0].text == pasted_text
+
+
 def test_cant_match_escape_sequence_too_long(parser):
     """The sequence did not match, and we hit the maximum sequence search
     length threshold, so each character should be issued as a key-press instead.
